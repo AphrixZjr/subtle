@@ -1,0 +1,74 @@
+name: Sync upstream and build every commit
+
+on:
+  schedule:
+    # UTC 00:23, 06:23, 12:23, 18:23 (Beijing 08:23, 14:23, 20:23, 02:23).
+    - cron: '23 */6 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: upstream-sync-and-build
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    # Keep repository activity independent of the Windows machine being online.
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    outputs:
+      upstream_sha: ${{ steps.sync.outputs.upstream_sha }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          fetch-depth: 0
+          # Only this trusted hosted job receives push credentials.
+          persist-credentials: true
+      - name: Synchronize upstream and refresh repository activity
+        id: sync
+        run: python3 ci/sync-upstream.py
+
+  plan:
+    needs: sync
+    runs-on: [self-hosted, windows, x64, subtle-build]
+    timeout-minutes: 15
+    outputs:
+      revisions: ${{ steps.plan.outputs.revisions }}
+      has_pending: ${{ steps.plan.outputs.has_pending }}
+    env:
+      HTTP_PROXY: http://127.0.0.1:10808
+      HTTPS_PROXY: http://127.0.0.1:10808
+      NO_PROXY: 127.0.0.1,localhost
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          path: controller
+          persist-credentials: false
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          repository: the-dissidents/subtle
+          ref: ${{ needs.sync.outputs.upstream_sha }}
+          path: source
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Enumerate unbuilt commits by SHA
+        id: plan
+        shell: powershell
+        env:
+          CONTROLLER_SHA: ${{ github.sha }}
+        run: ./controller/ci/get-pending-builds.ps1 -SourceRoot source -ControllerSha $env:CONTROLLER_SHA
+
+  build:
+    needs: plan
+    if: needs.plan.outputs.has_pending == 'true'
+    strategy:
+      fail-fast: false
+      max-parallel: 1
+      matrix:
+        revision: ${{ fromJSON(needs.plan.outputs.revisions) }}
+    uses: ./.github/workflows/local-build-on-dispatch.yml
+    with:
+      ref: ${{ matrix.revision }}

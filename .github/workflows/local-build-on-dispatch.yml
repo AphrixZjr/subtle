@@ -1,6 +1,6 @@
 name: Local Windows build on upstream push
 
-# Fork-side controller: receive repository_dispatch immediately and poll upstream main every 15 minutes.
+# Fork-side builder: manual/dispatch requests and each SHA selected by sync-upstream.yml.
 # Check out the controller and upstream source separately so branch/tag/SHA always comes from upstream.
 
 on:
@@ -11,16 +11,20 @@ on:
       ref:
         description: "Upstream branch, tag, or full 40-character SHA (default: main)"
         required: false
-  schedule:
-    - cron: "*/15 * * * *"
+  workflow_call:
+    inputs:
+      ref:
+        description: "Exact upstream commit selected by the six-hour poller"
+        required: true
+        type: string
 
 permissions:
   contents: read
 
 concurrency:
-  # Coalesce main update signals; keep each manual branch/tag/SHA run in its own group.
+  # The poller retains unbuilt SHAs, so coalescing signals cannot lose commits.
   group: ${{ github.event_name == 'workflow_dispatch' && format('local-windows-manual-{0}', github.run_id) || 'local-windows-main-updates' }}
-  # A full Windows build may exceed the polling interval, so a later schedule must not cancel it.
+  # Never cancel a running build when a later signal arrives.
   cancel-in-progress: false
 
 jobs:
@@ -49,7 +53,7 @@ jobs:
           EVENT_NAME: ${{ github.event_name }}
           DISPATCH_SHA: ${{ github.event.client_payload.sha }}
           DISPATCH_REF: ${{ github.event.client_payload.ref }}
-          MANUAL_REF: ${{ github.event.inputs.ref }}
+          MANUAL_REF: ${{ inputs.ref }}
         run: |
           $ErrorActionPreference = 'Stop'
 
@@ -123,16 +127,15 @@ jobs:
           $upstreamMainSha = Get-GitOutput @('-C', 'source', 'rev-parse', 'refs/remotes/origin/main^{commit}')
           $isUpstreamMain = ($upstreamSha -eq $upstreamMainSha).ToString().ToLowerInvariant()
 
-          $markerPath = 'C:\subtle-ci\last-successful-build-key'
-          $markerValue = "$upstreamSha $controllerSha"
-          if ($env:EVENT_NAME -eq 'schedule' -and (Test-Path -LiteralPath $markerPath)) {
-            $lastBuilt = (Get-Content -Raw -LiteralPath $markerPath).Trim()
-            if ($lastBuilt -eq $markerValue) {
+          $stampPath = "C:\subtle-ci\successful-builds\$upstreamSha.json"
+          if (Test-Path -LiteralPath $stampPath) {
+            $lastBuilt = Get-Content -Raw -LiteralPath $stampPath | ConvertFrom-Json
+            if ($lastBuilt.upstream_sha -ceq $upstreamSha -and $lastBuilt.controller_sha -ceq $controllerSha) {
               "should_build=false" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
               "upstream_sha=$upstreamSha" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
               "controller_sha=$controllerSha" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
               "is_upstream_main=$isUpstreamMain" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
-              Write-Host 'Upstream and CI controller are unchanged; skipping duplicate build.'
+              Write-Host 'This upstream SHA and CI controller were already uploaded successfully.'
               exit 0
             }
           }
@@ -195,6 +198,27 @@ jobs:
           BUILD_STARTED_UTC: ${{ steps.artifact.outputs.build_started_utc }}
           BUILD_ARTIFACT_PATH: ${{ steps.artifact.outputs.artifact_path }}
         run: ./controller/ci/upload-to-gdrive.ps1 -SourceRoot "$env:GITHUB_WORKSPACE\source" -ArtifactPath "$env:BUILD_ARTIFACT_PATH"
+
+      - name: Record verified upload for this commit
+        if: steps.resolve.outputs.should_build == 'true'
+        shell: powershell
+        env:
+          UPSTREAM_SHA: ${{ steps.resolve.outputs.upstream_sha }}
+          CONTROLLER_SHA: ${{ steps.resolve.outputs.controller_sha }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if ($env:UPSTREAM_SHA -notmatch '^[0-9a-f]{40}$' -or $env:CONTROLLER_SHA -notmatch '^[0-9a-f]{40}$') {
+            throw 'Refusing to record an invalid successful build.'
+          }
+          $stateRoot = 'C:\subtle-ci\successful-builds'
+          New-Item -ItemType Directory -Path $stateRoot -Force | Out-Null
+          $stamp = Join-Path $stateRoot "$env:UPSTREAM_SHA.json"
+          @{
+            upstream_sha = $env:UPSTREAM_SHA
+            controller_sha = $env:CONTROLLER_SHA
+            uploaded_at = [DateTime]::UtcNow.ToString('o')
+          } | ConvertTo-Json | Set-Content -LiteralPath "$stamp.tmp" -Encoding ascii
+          Move-Item -LiteralPath "$stamp.tmp" -Destination $stamp -Force
 
       - name: Record last successful upstream main build
         if: steps.resolve.outputs.should_build == 'true' && steps.resolve.outputs.is_upstream_main == 'true'

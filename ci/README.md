@@ -5,10 +5,12 @@
 ```text
 the-dissidents/subtle main
    ├─ 可选：repository_dispatch（上游接受通知 workflow 后可即时触发）
-   └─ 兜底：fork 每 15 分钟轮询 upstream/main
+   └─ fork 每 6 小时同步 upstream/main，枚举每个尚未构建的提交 SHA
                          │
                          ▼
-AphrixZjr/subtle 默认分支上的 local-build-on-dispatch.yml
+AphrixZjr/subtle 默认分支上的 sync-upstream.yml
+   ├─ GitHub 托管 runner → 推送 upstream-sync 分支（至少每 30 天一次）
+   └─ 逐个 SHA 调用 local-build-on-dispatch.yml
    └─ self-hosted / Windows / X64 / subtle-build runner
         ├─ controller/：fork 的可信 CI 脚本
         ├─ source/：从上游仓库按 branch/tag/SHA 独立 checkout
@@ -34,7 +36,11 @@ AphrixZjr/subtle 默认分支上的 local-build-on-dispatch.yml
 
 | 文件 | 说明 |
 |---|---|
-| `../.github/workflows/local-build-on-dispatch.yml` | fork 侧监听、轮询、构建和上传 workflow |
+| `../.github/workflows/sync-upstream.yml` | 每 6 小时同步推送、保活、枚举未构建提交 |
+| `../.github/workflows/local-build-on-dispatch.yml` | 按确切 SHA 构建和上传；支持手动、dispatch 和可复用调用 |
+| `sync-upstream.py` | 将上游源码树同步到独立分支，最长 30 天刷新一次推送 |
+| `get-pending-builds.ps1` | 按 Git 提交历史和逐提交成功记录生成队列 |
+| `test_commit_pipeline.py` | 本地临时 Git 仓库集成测试，无网络和真实构建 |
 | `upstream/notify-fork-build.yml` | 可选的上游即时通知 workflow |
 | `../build-windows-local.ps1` | 本机构建包装器与 MSYS2 探测 |
 | `upload-to-gdrive.ps1` | 严格验证本次产物并用 rclone 上传 |
@@ -100,14 +106,17 @@ refresh token 本身不会被定时“续期”。用户撤销授权、长期未
 
 ## C. fork workflow
 
-`.github/workflows/local-build-on-dispatch.yml` 必须存在于 fork 的默认分支，`schedule`、`workflow_dispatch` 和 `repository_dispatch` 才能可靠运行。
-公开仓库 fork 还需在 **Actions** 页明确启用 Actions/该 workflow；长期无活动时 GitHub 可能自动停用 schedule，需要重新启用。
+两个 workflow 都必须存在于 fork 的默认分支。公开仓库连续 60 天无活动会被 GitHub 自动停用定时任务；单纯运行 Actions、读取上游不算 fork 的提交活动。
+
+`sync-upstream.yml` 的同步 job 使用 GitHub 托管 runner，赋予该 job `contents: write`，把上游 `main` 的完整源码树同步推送到 fork 的 `upstream-sync` 分支。同步提交保留上游提交作为父节点，CI controller 仍留在 fork `main`。上游 SHA 变化立即在本轮同步中推送；即使上游静默，也最多每 30 天创建一次同步保活提交。因此 Windows 构建失败或本机离线不会阻止已经开始的同步 job 保活。同步不 force push，并发修改会显式失败。工作流不监听该同步分支的 push，避免自触发循环。
+
+轮询 cron 为 `23 */6 * * *`：北京时间 02:23、08:23、14:23、20:23。GitHub 调度可能延迟，因此不是即时 push 通知。已经被停用的 workflow 需要重新 enable，保活只能防止正常运行中的任务再次因静默停用。
 
 支持三种触发：
 
 1. `repository_dispatch`：上游即时通知，事件类型 `upstream-push`；
 2. `workflow_dispatch`：手动输入上游 branch、tag 或完整 40 位 SHA；留空构建 `upstream/main`；
-3. `schedule`：每 15 分钟检查 `upstream/main`。
+3. `schedule`：同步 workflow 每 6 小时检查 `upstream/main`，逐个 SHA 调用构建 workflow。
 
 轮询成功上传后把上游 SHA 与 CI controller SHA 记录到：
 
@@ -115,7 +124,16 @@ refresh token 本身不会被定时“续期”。用户撤销授权、长期未
 C:\subtle-ci\last-successful-build-key
 ```
 
-上游和 controller 均未变化时不重复构建；因此修改 CI 脚本后也会自动重跑。schedule 与 dispatch 共用“main updates”并发组，只保留一个待运行的最新主线信号；手动 branch/tag/SHA 使用基于 `run_id` 的唯一组，不会被后续 schedule 替换。运行中的完整构建不允许被新轮询取消，避免超过 15 分钟时持续饥饿。
+逐提交队列另使用以下持久状态（应随 runner 一起备份）：
+
+- `C:\subtle-ci\build-queue-baseline`：启用队列时从最后成功上传的 SHA 初始化，之后不随最新构建前移。
+- `C:\subtle-ci\successful-builds\<upstream-sha>.json`：只有 ZIP 上传并读回大小、MD5 验证成功后才写入，记录 upstream SHA、controller SHA 和上传时间。
+
+每轮通过 `git rev-list --reverse --topo-order baseline..HEAD` 枚举所有新增提交，包括合并引入的提交；不比较版本号，不按 tag/release 过滤。即使一次轮询间隔内有多个同版本号提交，也分别生成构建任务。已成功提交跳过，失败提交保留到下一轮重试；单个任务失败不会取消其他提交。每批最多 64 个任务、并行度 1，超过上限的提交留到后续轮询。上游改写历史导致 baseline 不再可达时会显式报错，不静默丢弃队列。
+
+controller 更新时额外重建当前上游 HEAD，不重建所有历史成功提交。同步保活写入独立分支，不改变 controller SHA，因此不会引起无意义的重复构建。手动调用支持 branch/tag/SHA；同一 upstream SHA + controller SHA 已有成功记录时跳过重复构建。运行中的构建不会被新轮询取消。
+
+恢复历史停机时可先手动构建最新上游；首次启用队列以该成功提交为基线，之后保证枚举每个新增的 `main` 可达提交。尚未合并到上游 `main` 的其他分支提交不属于自动轮询范围。
 
 仓库 Variable `GDRIVE_FOLDER_ID` 可覆盖目标。当前 workflow 带有该 fork 专用的非敏感默认 ID，因此未设置 Variable 也能运行。
 
@@ -165,9 +183,18 @@ $env:HTTPS_PROXY = 'http://127.0.0.1:10808'
 
 ## 安全与维护
 
-- workflow 使用 `contents: read`，checkout 不持久化 GitHub 凭据。
+- 只有托管 runner 上的同步 job 使用 `contents: write` 和临时 checkout 推送凭据；Windows 规划/构建 job 仍使用 `contents: read`，checkout 不持久化凭据。
 - OAuth 配置拥有 Drive 权限；runner 应使用专用低权限 Windows 账号或隔离虚拟机，不存放其它敏感文件。
 - 上游代码会在同一账号下执行，常驻 Drive token 无法形成强安全边界；高安全场景应把构建与上传拆到不同 runner/账号。
 - v2rayN 必须在上传和 token 刷新时运行；代理改变后同步更新 `runner.env.example`、watchdog 参数和 Windows 系统代理。
 - Drive 个人配额有限，应定期清理旧 SHA 产物。
 - 用无痕窗口检查固定文件夹链接，确认未登录用户只能查看和下载。
+
+## 回归验证
+
+```powershell
+actionlint .github/workflows/local-build-on-dispatch.yml .github/workflows/sync-upstream.yml
+python -B ci/test_commit_pipeline.py
+```
+
+测试覆盖：版本号不变的多个提交、合并提交、较旧失败提交在较新提交成功后仍重试、分批不丢提交、controller 更新、历史改写报错、同步分支源码树一致性、无变化时跳过、30 天保活路径及默认分支隔离。测试只操作临时本地仓库。
